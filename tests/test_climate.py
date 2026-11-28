@@ -168,6 +168,7 @@ async def test_climate_fahrenheit_setpoint_entity(monkeypatch):
     entity._resolve_target_temperature_entity()
 
     assert entity._target_temperature_entity == "input_number.terrace_floor_target_f"
+    assert entity._target_helper_unsub is not None  # helper changes are watched
     assert entity.temperature_unit == UnitOfTemperature.FAHRENHEIT
     assert entity.target_temperature == 67
     assert entity.min_temp == 62
@@ -187,6 +188,7 @@ async def test_climate_fahrenheit_setpoint_entity(monkeypatch):
     entity.turn_off_led = AsyncMock()
     monkeypatch.setattr(hass.services.__class__, "async_call", AsyncMock())
     monkeypatch.setattr(climate_module.asyncio, "sleep", AsyncMock())
+    entity.async_write_ha_state = Mock()
 
     await entity.async_set_temperature(temperature=67)
 
@@ -203,3 +205,4 @@ async def test_climate_fahrenheit_setpoint_entity(monkeypatch):
         if call.args[1] == 201
     )
     assert "A18365" in json.loads(ir_payload)["key1"]["data"]
+    entity.async_write_ha_state.assert_called_once()

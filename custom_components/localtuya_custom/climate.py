@@ -328,6 +328,7 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
         self._auto_target_temperature_entity = (
             f"input_number.{slugify(self.name)}_target_f" if self.name else None
         )
+        self._target_helper_unsub = None
 
         # HVAC Modes
         self._hvac_mode_dp = self._config.get(CONF_HVAC_MODE_DP)
@@ -689,12 +690,33 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
         if (value := self._helper_target_temperature()) is not None:
             self._target_temperature = value
 
+    def _ensure_target_helper_subscription(self):
+        """Watch the setpoint helper for changes made outside a service call.
+
+        The helper is often resolved lazily (the input_number platform may not
+        be set up yet when the climate entity is added), so the subscription is
+        armed from here rather than only from async_added_to_hass().
+        """
+        if (
+            not self._target_temperature_entity
+            or self.hass is None
+            or self._target_helper_unsub is not None
+        ):
+            return
+        self._target_helper_unsub = async_track_state_change_event(
+            self.hass,
+            [self._target_temperature_entity],
+            self._target_temperature_entity_changed,
+        )
+        self.async_on_remove(self._target_helper_unsub)
+
     def _resolve_target_temperature_entity(self):
         """Resolve the explicit helper, or the conventional one for this entity."""
         if self._mixed_temperature_units:
             return
         if self._target_temperature_entity:
             self._sync_target_from_helper()
+            self._ensure_target_helper_subscription()
             return
         if self.hass is None:
             return
@@ -715,6 +737,7 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
                 self._dp_temperature_unit = self._temperature_unit
                 self._temperature_unit = UnitOfTemperature.FAHRENHEIT
                 self._sync_target_from_helper()
+                self._ensure_target_helper_subscription()
                 return
 
     def _target_temperature_entity_changed(self, event):
@@ -805,6 +828,10 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
             round(dp_temperature / self._precision_target),
             self._config[CONF_TARGET_TEMPERATURE_DP],
         )
+        # The helper holds the target, so no DP echo will arrive to refresh the
+        # card: publish the new setpoint ourselves, before the IR sequence.
+        if self._target_temperature_entity and self.hass is not None:
+            self.async_write_ha_state()
         if self._state:
             await self.turn_on_led()
             await asyncio.sleep(1)
@@ -931,14 +958,8 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
                 )
             )
         if self._target_temperature_entity:
-            self.async_on_remove(
-                async_track_state_change_event(
-                    self.hass,
-                    [self._target_temperature_entity],
-                    self._target_temperature_entity_changed,
-                )
-            )
             self._sync_target_from_helper()
+            self._ensure_target_helper_subscription()
 
     async def _external_temperature_changed(self, event) -> None:
         """Refresh the display when the external temperature sensor updates."""
