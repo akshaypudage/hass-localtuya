@@ -208,6 +208,7 @@
                     "fan_dps_type": "DP value type",
                     "current_temperature_dp": "Current Temperature",
                     "target_temperature_dp": "Target Temperature",
+                    "target_temperature_entity": "(Optional) Target Temperature Entity (Fahrenheit helper)",
                     "temperature_step": "(Optional) Temperature Step",
                     "min_temperature": "Min Temperature",
                     "max_temperature": "Max Temperature",

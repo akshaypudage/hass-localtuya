@@ -35,8 +35,11 @@ from homeassistant.const import (
     PRECISION_HALVES,
     PRECISION_TENTHS,
     PRECISION_WHOLE,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
     UnitOfTemperature,
 )
+from homeassistant.util import slugify
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 from homeassistant.util.unit_conversion import TemperatureConverter
 from .entity import LocalTuyaEntity, async_setup_entry
@@ -55,6 +58,7 @@ from .const import (
     CONF_PRESET_SET,
     CONF_TARGET_PRECISION,
     CONF_TARGET_TEMPERATURE_DP,
+    CONF_TARGET_TEMPERATURE_ENTITY,
     CONF_TEMPERATURE_STEP,
     CONF_MIN_TEMP,
     CONF_MAX_TEMP,
@@ -175,6 +179,9 @@ def flow_schema(dps):
         vol.Optional(CONF_CURRENT_TEMPERATURE_DP): col_to_select(dps, is_dps=True),
         vol.Optional(CONF_CURRENT_TEMPERATURE_ENTITY): EntitySelector(
             EntitySelectorConfig(domain="sensor", device_class="temperature")
+        ),
+        vol.Optional(CONF_TARGET_TEMPERATURE_ENTITY): EntitySelector(
+            EntitySelectorConfig(domain="input_number")
         ),
         vol.Optional(CONF_TEMPERATURE_STEP): col_to_select(
             [PRECISION_WHOLE, PRECISION_HALVES, PRECISION_TENTHS]
@@ -312,6 +319,16 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
             CONF_CURRENT_TEMPERATURE_ENTITY
         )
 
+        # Optional Fahrenheit setpoint helper. When present, the entity is
+        # Fahrenheit-native and its target is read from this helper, while the
+        # temperature DP keeps its configured unit (usually whole °C).
+        self._target_temperature_entity = self._config.get(
+            CONF_TARGET_TEMPERATURE_ENTITY
+        )
+        self._auto_target_temperature_entity = (
+            f"input_number.{slugify(self.name)}_target_f" if self.name else None
+        )
+
         # HVAC Modes
         self._hvac_mode_dp = self._config.get(CONF_HVAC_MODE_DP)
         if hvac_modes := self._config.get(CONF_HVAC_MODE_SET, {}):
@@ -367,7 +384,23 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
                 self._max_temp = f_to_c(self._max_temp)
         else:
             set_temp_unit = config_unit(config_temp_unit)
+        # The temperature DP may use a different unit than the entity's target.
+        # Keep both so a Fahrenheit-native target can be backed by a Celsius DP.
+        self._dp_temperature_unit = set_temp_unit
+        self._mixed_temperature_units = bool(current_unit)
         self._temperature_unit = set_temp_unit
+        if self._target_temperature_entity and self._mixed_temperature_units:
+            _LOGGER.warning(
+                "Ignoring target_temperature_entity %s for %s: mixed-unit "
+                "configurations (%s) are not supported",
+                self._target_temperature_entity,
+                self.name,
+                config_temp_unit,
+            )
+            self._target_temperature_entity = None
+        elif self._target_temperature_entity:
+            # An explicitly configured helper makes the entity Fahrenheit-native.
+            self._temperature_unit = UnitOfTemperature.FAHRENHEIT
 
     @property
     def _is_on(self):
@@ -407,12 +440,21 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
     @property
     def min_temp(self):
         """Return the minimum temperature."""
+        if (value := self._helper_attribute("min")) is not None:
+            return value
+        if self._target_temperature_entity:
+            # Helper not loaded yet: translate the DP limits to native units.
+            return self._dp_to_native(self._min_temp)
         # DEFAULT_MIN_TEMP is in C
         return self._min_temp
 
     @property
     def max_temp(self):
         """Return the maximum temperature."""
+        if (value := self._helper_attribute("max")) is not None:
+            return value
+        if self._target_temperature_entity:
+            return self._dp_to_native(self._max_temp)
         # DEFAULT_MAX_TEMP is in C
         return self._max_temp
 
@@ -540,11 +582,15 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
     @property
     def target_temperature(self):
         """Return the temperature we try to reach."""
+        if (value := self._helper_target_temperature()) is not None:
+            return value
         return self._target_temperature
 
     @property
     def target_temperature_step(self):
         """Return the supported step of target temperature."""
+        if (step := self._helper_attribute("step")) is not None:
+            return step
         target_step = self._config.get(CONF_TEMPERATURE_STEP, DEFAULT_TEMPERATURE_STEP)
         return float(target_step)
 
@@ -592,6 +638,106 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
             self._swing_h_modes.to_tuya(swing_mode), self._swing_h_mode_dp
         )
 
+    def _helper_state(self):
+        """Return the setpoint helper state, if it is usable."""
+        if not self._target_temperature_entity or self.hass is None:
+            return None
+        state = self.hass.states.get(self._target_temperature_entity)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        return state
+
+    def _helper_temperature_native(self, value, state):
+        """Convert a helper value to the entity's native temperature unit."""
+        unit = state.attributes.get("unit_of_measurement")
+        if unit in ("°F", "F", "fahrenheit"):
+            source = UnitOfTemperature.FAHRENHEIT
+        elif unit in ("°C", "C", "celsius"):
+            source = UnitOfTemperature.CELSIUS
+        else:
+            return value
+        if source == self._temperature_unit:
+            return value
+        return TemperatureConverter.convert(value, source, self._temperature_unit)
+
+    def _helper_attribute(self, name):
+        """Return a numeric helper attribute (min/max/step) in native units."""
+        state = self._helper_state()
+        if state is None or (raw := state.attributes.get(name)) is None:
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if name == "step":
+            return value
+        return self._helper_temperature_native(value, state)
+
+    def _helper_target_temperature(self):
+        """Return the exact setpoint held by the helper, in native units."""
+        state = self._helper_state()
+        if state is None:
+            return None
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            return None
+        return self._helper_temperature_native(value, state)
+
+    def _sync_target_from_helper(self):
+        """Keep the internal target in sync with the helper."""
+        if (value := self._helper_target_temperature()) is not None:
+            self._target_temperature = value
+
+    def _resolve_target_temperature_entity(self):
+        """Resolve the explicit helper, or the conventional one for this entity."""
+        if self._mixed_temperature_units:
+            return
+        if self._target_temperature_entity:
+            self._sync_target_from_helper()
+            return
+        if self.hass is None:
+            return
+        candidates = []
+        if self.entity_id:
+            object_id = self.entity_id.split(".", 1)[1]
+            candidates.append(f"input_number.{object_id}_target_f")
+        if self._auto_target_temperature_entity:
+            candidates.append(self._auto_target_temperature_entity)
+        for candidate in candidates:
+            state = self.hass.states.get(candidate)
+            if state is not None and state.attributes.get("unit_of_measurement") in (
+                "°F",
+                "F",
+            ):
+                self._target_temperature_entity = candidate
+                # The DP keeps its configured unit; the entity becomes Fahrenheit.
+                self._dp_temperature_unit = self._temperature_unit
+                self._temperature_unit = UnitOfTemperature.FAHRENHEIT
+                self._sync_target_from_helper()
+                return
+
+    def _target_temperature_entity_changed(self, event):
+        """Refresh the target when the helper is changed outside a service call."""
+        self._sync_target_from_helper()
+        self.async_write_ha_state()
+
+    def _dp_to_native(self, value):
+        """Convert a value from the DP unit to the entity's native unit."""
+        if self._dp_temperature_unit == self._temperature_unit:
+            return value
+        return TemperatureConverter.convert(
+            value, self._dp_temperature_unit, self._temperature_unit
+        )
+
+    def _native_to_dp(self, value):
+        """Convert a value from the entity's native unit to the DP unit."""
+        if self._dp_temperature_unit == self._temperature_unit:
+            return value
+        return TemperatureConverter.convert(
+            value, self._temperature_unit, self._dp_temperature_unit
+        )
+
     def _ir_temperature_f(self, temperature):
         """Return a target temperature in Fahrenheit for the A1 frame."""
         if temperature is None:
@@ -622,32 +768,49 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
             "key_num": 1,
         }
         _LOGGER.debug("Sending IR frame %s (%s)", key, frame.hex().upper())
-        await self._device.set_dp(
-            json.dumps(payload, separators=(",", ":")), 201
-        )
+        await self._device.set_dp(json.dumps(payload, separators=(",", ":")), 201)
 
     async def async_set_temperature(self, **kwargs):
         """Set new target temperature."""
-        if ATTR_TEMPERATURE in kwargs and self.has_config(CONF_TARGET_TEMPERATURE_DP):
-            temperature = kwargs[ATTR_TEMPERATURE]
-            ir_temperature_f = self._ir_temperature_f(temperature)
+        if ATTR_TEMPERATURE not in kwargs or not self.has_config(
+            CONF_TARGET_TEMPERATURE_DP
+        ):
+            return
 
+        temperature = kwargs[ATTR_TEMPERATURE]
+
+        if self._target_temperature_entity and self.hass is not None:
+            # The helper is the source of truth for the exact Fahrenheit target.
+            exact_temperature = round(float(temperature))
+            await self.hass.services.async_call(
+                "input_number",
+                "set_value",
+                {
+                    "entity_id": self._target_temperature_entity,
+                    "value": exact_temperature,
+                },
+                blocking=True,
+            )
+            self._target_temperature = float(exact_temperature)
+            ir_temperature_f = self._ir_temperature_f(exact_temperature)
+            dp_temperature = self._native_to_dp(exact_temperature)
+        else:
+            ir_temperature_f = self._ir_temperature_f(temperature)
             if self._target_temp_forced_to_celsius:
                 # Revert Temperature to Fahrenheit it was forced to celsius
                 temperature = round(c_to_f(temperature))
+            dp_temperature = temperature
 
-            temperature = round(temperature / self._precision_target)
-            await self._device.set_dp(
-                temperature, self._config[CONF_TARGET_TEMPERATURE_DP]
-            )
-            if self._state:
-                await self.turn_on_led()
-                await asyncio.sleep(1)
-                await self.async_send_ir(
-                    self.hvac_mode, ir_temperature_f, self.fan_mode
-                )
-                await asyncio.sleep(1)
-                await self.turn_off_led()
+        await self._device.set_dp(
+            round(dp_temperature / self._precision_target),
+            self._config[CONF_TARGET_TEMPERATURE_DP],
+        )
+        if self._state:
+            await self.turn_on_led()
+            await asyncio.sleep(1)
+            await self.async_send_ir(self.hvac_mode, ir_temperature_f, self.fan_mode)
+            await asyncio.sleep(1)
+            await self.turn_off_led()
 
     async def async_set_fan_mode(self, fan_mode):
         """Set new target fan mode."""
@@ -749,12 +912,15 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
         await self._device.set_dp(preset_value, self._preset_dp)
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to the external temperature sensor, if configured.
+        """Subscribe to the external temperature sensor and target helper.
 
         The climate entity otherwise only re-renders on its own device
         updates, so a room sensor ticking away would never refresh the
-        display until the next interaction or device poll.
+        display until the next interaction or device poll. A setpoint
+        helper is watched the same way so changing it updates the card
+        immediately.
         """
+        self._resolve_target_temperature_entity()
         await super().async_added_to_hass()
         if self._current_temperature_entity:
             self.async_on_remove(
@@ -764,6 +930,15 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
                     self._external_temperature_changed,
                 )
             )
+        if self._target_temperature_entity:
+            self.async_on_remove(
+                async_track_state_change_event(
+                    self.hass,
+                    [self._target_temperature_entity],
+                    self._target_temperature_entity_changed,
+                )
+            )
+            self._sync_target_from_helper()
 
     async def _external_temperature_changed(self, event) -> None:
         """Refresh the display when the external temperature sensor updates."""
@@ -785,32 +960,43 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
         """Device status was updated."""
         self._state = self.dp_value(self._dp_id)
 
+        # Resolve the setpoint helper lazily as well: the helper platform may
+        # not have been set up yet when the entity was added to hass.
+        if not self._target_temperature_entity and not self._mixed_temperature_units:
+            self._resolve_target_temperature_entity()
+
         # Update target temperature
         if self.has_config(CONF_TARGET_TEMPERATURE_DP) and (
             target_dp_value := self.dp_value(CONF_TARGET_TEMPERATURE_DP)
         ):
             self._target_temperature = target_dp_value * self._precision_target
+            if self._target_temp_forced_to_celsius:
+                self._target_temperature = f_to_c(self._target_temperature)
+            elif self._target_temp_forced_to_celsius is None:
+                self._target_temperature = self._dp_to_native(self._target_temperature)
 
         # Update current temperature
         if self.has_config(CONF_CURRENT_TEMPERATURE_DP) and (
             current_dp_temp := self.dp_value(CONF_CURRENT_TEMPERATURE_DP)
         ):
             self._current_temperature = current_dp_temp * self._precision
+            if self._target_temp_forced_to_celsius is False:
+                self._current_temperature = f_to_c(self._current_temperature)
+            elif self._target_temp_forced_to_celsius is None:
+                self._current_temperature = self._dp_to_native(
+                    self._current_temperature
+                )
 
-        # Force the Current temperature and Target temperature to matching the unit.
-        if self._target_temp_forced_to_celsius:
-            self._target_temperature = f_to_c(self._target_temperature)
-        elif self._target_temp_forced_to_celsius is False:
-            self._current_temperature = f_to_c(self._current_temperature)
+        # A configured helper is the source of truth for the target, so a DP
+        # echo (rounded to whole °C) never pulls it back from 67 °F to 66.2 °F.
+        self._sync_target_from_helper()
 
         # Override current temperature from an external sensor entity when
         # configured (e.g. room TH sensor instead of the IR controller's own
         # reading). Kept in sync here as well so internal consumers such as
         # heuristic_action also run off room temperature.
         if self._current_temperature_entity and self.hass:
-            sensor_state = self.hass.states.get(
-                self._current_temperature_entity
-            )
+            sensor_state = self.hass.states.get(self._current_temperature_entity)
             if sensor_state is not None:
                 try:
                     self._current_temperature = self._converted_sensor_temperature(

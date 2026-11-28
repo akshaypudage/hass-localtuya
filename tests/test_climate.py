@@ -2,6 +2,9 @@
 
 from . import *
 import copy
+import json
+from homeassistant.const import UnitOfTemperature
+from custom_components.localtuya_custom import climate as climate_module
 from custom_components.localtuya_custom.climate import (
     LocalTuyaClimate,
     HVACAction,
@@ -140,3 +143,63 @@ async def test_climate():
     device.status_updated({**DPS_STATUS, **{"11": "up", "12": "both"}})
     assert entity_1.swing_mode == "up-only"
     assert entity_1.swing_horizontal_mode == "left-and-right"
+
+
+async def test_climate_fahrenheit_setpoint_entity(monkeypatch):
+    """A Fahrenheit helper drives the target while the DP stays Celsius."""
+    config = copy.deepcopy(CONFIG)
+    entity_config = config[DEVICE_NAME]["entities"][0]
+    entity_config["temperature_unit"] = "celsius"
+    entity_config["min_temperature"] = 16
+    entity_config["max_temperature"] = 30
+    entity_config["precision"] = "0.1"
+
+    device = await init(config, PLATFORM_DOMAIN, LocalTuyaClimate)
+    entity: LocalTuyaClimate = get_entites(device)[0]
+    hass = device.hass
+
+    entity.hass = hass
+    entity.entity_id = "climate.terrace_floor"
+    hass.states.async_set(
+        "input_number.terrace_floor_target_f",
+        "67",
+        {"min": 62, "max": 86, "step": 1, "unit_of_measurement": "°F"},
+    )
+    entity._resolve_target_temperature_entity()
+
+    assert entity._target_temperature_entity == "input_number.terrace_floor_target_f"
+    assert entity.temperature_unit == UnitOfTemperature.FAHRENHEIT
+    assert entity.target_temperature == 67
+    assert entity.min_temp == 62
+    assert entity.max_temp == 86
+    assert entity.target_temperature_step == 1
+    assert round(entity._native_to_dp(67), 2) == 19.44
+
+    device.status_updated({**DPS_STATUS, "16": 19, "24": 194})
+    assert entity.target_temperature == 67  # helper wins over 19 °C (66.2 °F)
+    assert round(entity.current_temperature, 1) == 66.9  # 19.4 °C in °F
+
+    entity._state = True
+    entity._hvac_mode = HVACMode.HEAT
+    entity._status = {"1": True, "4": "warm", "5": "auto"}
+    entity._device.set_dp = AsyncMock()
+    entity.turn_on_led = AsyncMock()
+    entity.turn_off_led = AsyncMock()
+    monkeypatch.setattr(hass.services.__class__, "async_call", AsyncMock())
+    monkeypatch.setattr(climate_module.asyncio, "sleep", AsyncMock())
+
+    await entity.async_set_temperature(temperature=67)
+
+    hass.services.async_call.assert_awaited_once_with(
+        "input_number",
+        "set_value",
+        {"entity_id": "input_number.terrace_floor_target_f", "value": 67},
+        blocking=True,
+    )
+    entity._device.set_dp.assert_any_await(19, "16")
+    ir_payload = next(
+        call.args[0]
+        for call in entity._device.set_dp.await_args_list
+        if call.args[1] == 201
+    )
+    assert "A18365" in json.loads(ir_payload)["key1"]["data"]
