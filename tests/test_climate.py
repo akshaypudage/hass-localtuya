@@ -2,6 +2,7 @@
 
 from . import *
 import copy
+from types import SimpleNamespace
 import json
 from homeassistant.const import UnitOfTemperature
 from custom_components.localtuya_custom import climate as climate_module
@@ -206,3 +207,69 @@ async def test_climate_fahrenheit_setpoint_entity(monkeypatch):
     )
     assert "A18365" in json.loads(ir_payload)["key1"]["data"]
     entity.async_write_ha_state.assert_called_once()
+
+
+async def test_climate_helper_change_applies_to_unit(monkeypatch):
+    """A helper change outside the climate service must reach the unit."""
+    config = copy.deepcopy(CONFIG)
+    entity_config = config[DEVICE_NAME]["entities"][0]
+    entity_config["temperature_unit"] = "celsius"
+    entity_config["min_temperature"] = 16
+    entity_config["max_temperature"] = 30
+    entity_config["precision"] = "0.1"
+
+    device = await init(config, PLATFORM_DOMAIN, LocalTuyaClimate)
+    entity: LocalTuyaClimate = get_entites(device)[0]
+    hass = device.hass
+    entity.hass = hass
+    entity.entity_id = "climate.terrace_floor"
+
+    helper = "input_number.terrace_floor_target_f"
+    attributes = {"min": 62, "max": 86, "step": 1, "unit_of_measurement": "°F"}
+    hass.states.async_set(helper, "66", attributes)
+    entity._resolve_target_temperature_entity()
+    # Drive the handler manually so the debounce timer is the only schedule.
+    entity._target_helper_unsub()
+    entity._target_helper_unsub = None
+    assert entity.target_temperature == 66
+
+    entity._state = True
+    entity._hvac_mode = HVACMode.HEAT
+    entity._status = {"1": True, "4": "warm", "5": "auto"}
+    entity._device.set_dp = AsyncMock()
+    entity.turn_on_led = AsyncMock()
+    entity.turn_off_led = AsyncMock()
+    monkeypatch.setattr(climate_module.asyncio, "sleep", AsyncMock())
+    entity.async_write_ha_state = Mock()
+    scheduled = Mock(return_value=Mock())
+    monkeypatch.setattr(climate_module, "async_call_later", scheduled)
+
+    # A slider change updates the state machine without calling the service.
+    hass.states.async_set(helper, "68", attributes)
+    entity._target_temperature_entity_changed(
+        SimpleNamespace(data={"new_state": hass.states.get(helper)})
+    )
+
+    assert entity.target_temperature == 68
+    assert entity._target_apply_unsub is not None
+    scheduled.assert_called_once()
+
+    await entity._async_apply_pending_target(None)
+
+    entity._device.set_dp.assert_any_await(20, "16")  # 68 °F = 20 °C
+    ir_payload = next(
+        call.args[0]
+        for call in entity._device.set_dp.await_args_list
+        if call.args[1] == 201
+    )
+    assert "A18366" in json.loads(ir_payload)["key1"]["data"]
+
+    # A change that only echoes the value we already applied must not queue a
+    # second frame (this is what async_set_temperature relies on).
+    entity._target_temperature = 70.0
+    hass.states.async_set(helper, "70", attributes)
+    entity._target_temperature_entity_changed(
+        SimpleNamespace(data={"new_state": hass.states.get(helper)})
+    )
+    assert entity._target_apply_unsub is None
+    assert scheduled.call_count == 1

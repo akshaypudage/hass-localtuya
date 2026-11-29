@@ -11,7 +11,7 @@ from homeassistant.helpers.selector import (
     EntitySelectorConfig,
     ObjectSelector,
 )
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
 import voluptuous as vol
 from homeassistant.components.climate import (
@@ -136,6 +136,10 @@ DEFAULT_PRECISION = 0.1
 DEFAULT_TEMPERATURE_STEP = PRECISION_HALVES
 # Empirically tested to work for AVATTO thermostat
 MODE_WAIT = 0.1
+
+# Debounce for helper-driven setpoint changes (the helper is usually a slider,
+# which fires many state changes while being dragged).
+TARGET_HELPER_DEBOUNCE = 1.0
 
 FAN_SPEEDS_DEFAULT = {"1": "Low", "2": "Medium", "3": "High"}
 
@@ -329,6 +333,8 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
             f"input_number.{slugify(self.name)}_target_f" if self.name else None
         )
         self._target_helper_unsub = None
+        self._target_apply_unsub = None
+        self._target_apply_pending = None
 
         # HVAC Modes
         self._hvac_mode_dp = self._config.get(CONF_HVAC_MODE_DP)
@@ -741,9 +747,59 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
                 return
 
     def _target_temperature_entity_changed(self, event):
-        """Refresh the target when the helper is changed outside a service call."""
+        """Apply a target changed outside a service call.
+
+        The helper is the source of truth, so a value changed through its own
+        slider or a script has to reach the controller (DP) and the unit (A1
+        frame) just like climate.set_temperature does. Changes made by
+        async_set_temperature are already applied there and are skipped here.
+        """
+        new_state = event.data.get("new_state")
+        try:
+            new_target = float(new_state.state)
+        except (AttributeError, TypeError, ValueError):
+            self._sync_target_from_helper()
+            self.async_write_ha_state()
+            return
+
+        previous = self._target_temperature
         self._sync_target_from_helper()
         self.async_write_ha_state()
+        if previous is not None and abs(new_target - float(previous)) < 0.5:
+            return
+        self._schedule_target_apply(new_target)
+
+    def _schedule_target_apply(self, temperature):
+        """Debounce helper changes, then push the last value to the unit."""
+        if self._target_apply_unsub is not None:
+            self._target_apply_unsub()
+        self._target_apply_pending = temperature
+        self._target_apply_unsub = async_call_later(
+            self.hass, TARGET_HELPER_DEBOUNCE, self._async_apply_pending_target
+        )
+
+    async def _async_apply_pending_target(self, _now):
+        """Write the helper's latest value to the DP and send the A1 frame."""
+        self._target_apply_unsub = None
+        temperature = self._target_apply_pending
+        self._target_apply_pending = None
+        if temperature is None or not self.has_config(CONF_TARGET_TEMPERATURE_DP):
+            return
+        dp_temperature = self._native_to_dp(temperature)
+        await self._device.set_dp(
+            round(dp_temperature / self._precision_target),
+            self._config[CONF_TARGET_TEMPERATURE_DP],
+        )
+        if self._state:
+            await self.turn_on_led()
+            await asyncio.sleep(1)
+            await self.async_send_ir(
+                self.hvac_mode,
+                self._ir_temperature_f(temperature),
+                self.fan_mode,
+            )
+            await asyncio.sleep(1)
+            await self.turn_off_led()
 
     def _dp_to_native(self, value):
         """Convert a value from the DP unit to the entity's native unit."""
@@ -805,6 +861,9 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
         if self._target_temperature_entity and self.hass is not None:
             # The helper is the source of truth for the exact Fahrenheit target.
             exact_temperature = round(float(temperature))
+            # Record the target before the helper service fires its state
+            # change, so the helper listener does not send a second A1 frame.
+            self._target_temperature = float(exact_temperature)
             await self.hass.services.async_call(
                 "input_number",
                 "set_value",
@@ -814,7 +873,6 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
                 },
                 blocking=True,
             )
-            self._target_temperature = float(exact_temperature)
             ir_temperature_f = self._ir_temperature_f(exact_temperature)
             dp_temperature = self._native_to_dp(exact_temperature)
         else:
@@ -960,6 +1018,13 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
         if self._target_temperature_entity:
             self._sync_target_from_helper()
             self._ensure_target_helper_subscription()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel a pending debounced setpoint apply."""
+        if self._target_apply_unsub is not None:
+            self._target_apply_unsub()
+            self._target_apply_unsub = None
+        await super().async_will_remove_from_hass()
 
     async def _external_temperature_changed(self, event) -> None:
         """Refresh the display when the external temperature sensor updates."""
