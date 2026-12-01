@@ -701,20 +701,39 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
 
         The helper is often resolved lazily (the input_number platform may not
         be set up yet when the climate entity is added), so the subscription is
-        armed from here rather than only from async_added_to_hass().
+        armed from here rather than only from async_added_to_hass(). It is also
+        re-armed on every device update: a watch that was torn down (for
+        example when the entity was re-added) must not leave a stale handle
+        behind, because that would make every later call a silent no-op.
         """
-        if (
-            not self._target_temperature_entity
-            or self.hass is None
-            or self._target_helper_unsub is not None
-        ):
+        if self.hass is None:
+            return
+        if self._target_temperature_entity is None:
+            self._resolve_target_temperature_entity()
+        if self._target_temperature_entity is None:
+            return
+        if self._target_helper_unsub is not None:
             return
         self._target_helper_unsub = async_track_state_change_event(
             self.hass,
             [self._target_temperature_entity],
             self._target_temperature_entity_changed,
         )
-        self.async_on_remove(self._target_helper_unsub)
+        _LOGGER.debug(
+            "Watching setpoint helper %s for %s",
+            self._target_temperature_entity,
+            self.entity_id,
+        )
+
+    def _cancel_target_helper_subscription(self):
+        """Stop watching the setpoint helper.
+
+        The handle is cleared so a later ``_ensure`` call can arm a fresh
+        subscription instead of early-returning on a dead one.
+        """
+        if self._target_helper_unsub is not None:
+            self._target_helper_unsub()
+            self._target_helper_unsub = None
 
     def _resolve_target_temperature_entity(self):
         """Resolve the explicit helper, or the conventional one for this entity."""
@@ -1015,12 +1034,14 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
                     self._external_temperature_changed,
                 )
             )
-        if self._target_temperature_entity:
-            self._sync_target_from_helper()
-            self._ensure_target_helper_subscription()
+        # The helper watch is armed and torn down by this entity itself, so
+        # register the cleanup once here instead of from the arming helper.
+        self.async_on_remove(self._cancel_target_helper_subscription)
+        self._ensure_target_helper_subscription()
 
     async def async_will_remove_from_hass(self) -> None:
-        """Cancel a pending debounced setpoint apply."""
+        """Cancel the helper watch and any pending debounced apply."""
+        self._cancel_target_helper_subscription()
         if self._target_apply_unsub is not None:
             self._target_apply_unsub()
             self._target_apply_unsub = None
@@ -1047,9 +1068,10 @@ class LocalTuyaClimate(LocalTuyaEntity, ClimateEntity):
         self._state = self.dp_value(self._dp_id)
 
         # Resolve the setpoint helper lazily as well: the helper platform may
-        # not have been set up yet when the entity was added to hass.
-        if not self._target_temperature_entity and not self._mixed_temperature_units:
-            self._resolve_target_temperature_entity()
+        # not have been set up yet when the entity was added to hass. The watch
+        # is re-armed on every update so a subscription lost across a reload is
+        # restored without waiting for a restart.
+        self._ensure_target_helper_subscription()
 
         # Update target temperature
         if self.has_config(CONF_TARGET_TEMPERATURE_DP) and (

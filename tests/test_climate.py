@@ -273,3 +273,60 @@ async def test_climate_helper_change_applies_to_unit(monkeypatch):
     )
     assert entity._target_apply_unsub is None
     assert scheduled.call_count == 1
+
+
+async def test_helper_watch_rearms_after_removal(monkeypatch):
+    """A torn-down helper watch must be re-armed by the next device update.
+
+    Regression: the subscription handle was kept after removal, so every later
+    ``_ensure_target_helper_subscription`` call early-returned on the stale
+    handle and helper-only target changes never reached the entity.
+    """
+    config = copy.deepcopy(CONFIG)
+    entity_config = config[DEVICE_NAME]["entities"][0]
+    entity_config["temperature_unit"] = "celsius"
+    entity_config["min_temperature"] = 16
+    entity_config["max_temperature"] = 30
+    entity_config["precision"] = "0.1"
+
+    device = await init(config, PLATFORM_DOMAIN, LocalTuyaClimate)
+    entity: LocalTuyaClimate = get_entites(device)[0]
+    hass = device.hass
+    entity.hass = hass
+    entity.entity_id = "climate.terrace_floor"
+
+    helper = "input_number.terrace_floor_target_f"
+    attributes = {"min": 62, "max": 86, "step": 1, "unit_of_measurement": "°F"}
+    hass.states.async_set(helper, "66", attributes)
+
+    subscriptions = []
+    unsubscribed = []
+
+    def fake_track(hass_, entity_ids, callback):
+        entity_ids = tuple(entity_ids)
+        subscriptions.append((entity_ids, callback))
+        return Mock(side_effect=lambda: unsubscribed.append(entity_ids))
+
+    monkeypatch.setattr(climate_module, "async_track_state_change_event", fake_track)
+
+    entity._resolve_target_temperature_entity()
+    assert entity._target_temperature_entity == helper
+    assert entity._target_helper_unsub is not None
+    assert len(subscriptions) == 1
+    assert subscriptions[0][0] == (helper,)
+
+    # Arming again must not stack a second subscription.
+    entity._ensure_target_helper_subscription()
+    assert len(subscriptions) == 1
+
+    # The entity is removed and HA runs the registered on_remove callbacks.
+    entity._cancel_target_helper_subscription()
+    assert entity._target_helper_unsub is None
+    assert unsubscribed == [(helper,)]
+
+    # The next device update re-arms the watch instead of no-op'ing on the
+    # stale handle.
+    device.status_updated(DPS_STATUS)
+    assert entity._target_helper_unsub is not None
+    assert len(subscriptions) == 2
+    assert subscriptions[1][1] == entity._target_temperature_entity_changed
